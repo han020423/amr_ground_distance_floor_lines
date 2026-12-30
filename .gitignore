@@ -1,0 +1,4 @@
+# 결과 영상은 용량이 커서(약 130MB) GitHub에 올리지 않는다(나스에만 둠)
+results/*.mp4
+__pycache__/
+*.pyc

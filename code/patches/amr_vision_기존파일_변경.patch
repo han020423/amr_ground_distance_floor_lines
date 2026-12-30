@@ -1,0 +1,471 @@
+diff --git a/ros_ws/src/amr_vision/amr_vision/legacy_core.py b/ros_ws/src/amr_vision/amr_vision/legacy_core.py
+index 430cf39..1aa2275 100644
+--- a/ros_ws/src/amr_vision/amr_vision/legacy_core.py
++++ b/ros_ws/src/amr_vision/amr_vision/legacy_core.py
+@@ -23,14 +23,18 @@ def depth_colormap(depth_m, args):
+     return colored, valid
+ 
+ 
+-def z_label(depth):
+-    """화면 거리 글자. near: 앞뒤 섞여 가까운 층 값, obs: 겹친 깊이 장애물의 가장 가까운 점, Z<0.3m: 카메라 최소 거리 이내."""
++def z_label(depth, ranged=None):
++    """화면 거리 글자. near: 앞뒤 섞여 가까운 층 값, obs: 겹친 깊이 장애물의 가장 가까운 점, Z<0.3m: 카메라 최소 거리 이내.
++    ranged(ground_range.fuse 결과): G = 깊이 대신 특허 접지 거리, ? = 깊이·접지 거리가 많이 달라 가까운 값을 씀."""
++    if ranged and ranged.get("valid") and ranged["source"] == "ground":
++        return f"G~{ranged['z_m']:.2f}m" + (" ?" if ranged.get("suspect") else "")
+     z, status = depth["z_m"], depth.get("status")
+     if z is None:
+         return "Z:N/A"
+     if status == "too_close":
+         return f"Z<{z:.1f}m"
+-    return f"Z~{z:.2f}m" + {"roi_near": " near", "obstacle_nearest": " obs"}.get(status, "")
++    return (f"Z~{z:.2f}m" + {"roi_near": " near", "obstacle_nearest": " obs"}.get(status, "")
++            + (" ?" if ranged and ranged.get("suspect") else ""))
+ 
+ 
+ def draw_frame(color, depth_m, detections, reference, args, overlay=False, boxes_on_left=True):
+@@ -46,8 +50,8 @@ def draw_frame(color, depth_m, detections, reference, args, overlay=False, boxes
+         roi, z = item["depth"]["roi_xyxy"], item["depth"]["z_m"]
+         identity = f" ID:{item['track_id']}" if item.get("track_id") is not None else (
+             " ID:pending" if item.get("track_status") == "pending" else "")
+-        label = f"{item['class_name']}{identity} {item['confidence']:.2f} | " + z_label(item["depth"])
+-        tint = (0, 230, 0) if z is not None else (0, 180, 255)
++        label = f"{item['class_name']}{identity} {item['confidence']:.2f} | " + z_label(item["depth"], item.get("range"))
++        tint = (0, 230, 0) if z is not None or (item.get("range") or {}).get("valid") else (0, 180, 255)
+         for canvas in ((left, colored) if boxes_on_left else (colored,)):
+             # 관측된 현재 객체에만 이전 중심점 선을 그린다. 예측 위치/미탐 박스는 표시하지 않는다.
+             history = item.get("observed_history", [])
+diff --git a/ros_ws/src/amr_vision/amr_vision/node.py b/ros_ws/src/amr_vision/amr_vision/node.py
+index 2df8089..18ee709 100644
+--- a/ros_ws/src/amr_vision/amr_vision/node.py
++++ b/ros_ws/src/amr_vision/amr_vision/node.py
+@@ -41,6 +41,7 @@ from cv_bridge import CvBridge
+ from ultralytics import YOLO
+ from amr_vision_msgs.msg import ObjectHintArray, PathBlock, TrackedObject, TrackedObjectArray
+ from . import legacy_core as core
++from . import ground_range
+ from . import scene
+ from . import orientation
+ from . import display
+@@ -107,6 +108,13 @@ SCENE_DEFAULTS = dict(
+     path_block_enable=False, path_block_topic="/amr/vision/path_block", path_block_ahead_m=.8, path_block_half_m=.45,
+     path_block_need_gap_m=.9, path_block_min_points=5, path_block_lonely_m=.1, path_block_hold_s=1., path_block_blind_keep_s=3.,
+     path_block_blind_margin_m=.15, path_block_release_margin_m=.1, path_block_min_area_m2=0., path_block_caution_keep_s=0.,
++    # 특허 접지 거리(ground_range.py, 2026-11-18): 사람 발 위치와 바닥 평면으로 거리를 구해 깊이가 없을 때 메운다.
++    ground_range_enable=False, ground_range_topic="/amr/vision/ground_range", ground_range_classes=["person"],
++    ground_range_min_range_m=.3, ground_range_max_range_m=4., ground_range_bottom_margin_px=10,
++    ground_range_contact_offset_px=6., ground_range_min_height_m=.9, ground_range_max_height_m=2.2,
++    ground_range_floor_height_min_m=.2, ground_range_floor_height_max_m=1.2, ground_range_grid_contact=False,
++    ground_range_grid_check=False, ground_range_grid_cells=8, ground_range_grid_threshold=20.,
++    ground_range_refine_plane=True, ground_range_hidden_height_m=.08, ground_range_contact_max_height_m=.15, ground_range_agree_abs_m=.5, ground_range_agree_ratio=.15, ground_range_fill_detections=True,
+     embedding_model_path="", embedding_device="intel:cpu", embedding_num_threads=2,
+     record_enable=False, record_dir="~/amr_vision_records", record_max_rate_hz=1.)
+ 
+@@ -197,6 +205,21 @@ class VisionNode(Node):
+             blind_keep_s=s["path_block_blind_keep_s"], blind_margin_m=s["path_block_blind_margin_m"],
+             release_margin_m=s["path_block_release_margin_m"], min_area_m2=s["path_block_min_area_m2"],
+             caution_keep_s=s["path_block_caution_keep_s"]).validate()
++        if s["ground_range_enable"] and not s["detections_enable"]:
++            # 바닥 평면은 장면 worker가 찾는다.
++            s["ground_range_enable"] = False
++            self.get_logger().warning("detections_enable:=false라 특허 접지 거리(ground_range)도 끕니다.")
++        self.ground_config = ground_range.GroundRangeConfig(
++            classes=tuple(s["ground_range_classes"]), min_range_m=s["ground_range_min_range_m"],
++            max_range_m=s["ground_range_max_range_m"], bottom_margin_px=s["ground_range_bottom_margin_px"],
++            contact_offset_px=s["ground_range_contact_offset_px"], min_height_m=s["ground_range_min_height_m"],
++            max_height_m=s["ground_range_max_height_m"], floor_height_min_m=s["ground_range_floor_height_min_m"],
++            floor_height_max_m=s["ground_range_floor_height_max_m"], grid_cells=s["ground_range_grid_cells"],
++            grid_threshold=s["ground_range_grid_threshold"], grid_contact=s["ground_range_grid_contact"],
++            grid_check=s["ground_range_grid_check"], agree_abs_m=s["ground_range_agree_abs_m"],
++            agree_ratio=s["ground_range_agree_ratio"], refine_plane=s["ground_range_refine_plane"],
++            hidden_height_m=s["ground_range_hidden_height_m"],
++            contact_max_height_m=s["ground_range_contact_max_height_m"]).validate()
+         if s["obstacle_points_enable"] and not (s["obstacle_points_max_rate_hz"] > 0 and s["obstacle_points_voxel_m"] > 0
+                                                 and s["obstacle_points_max_range_m"] > 0):
+             raise ValueError("obstacle_points_max_rate_hz·voxel_m·max_range_m은 0보다 커야 합니다.")
+@@ -304,7 +327,10 @@ class VisionNode(Node):
+         self.scene_stats = dict(detections_published=0, detections_stale=0, detections_stale_last_age_ms=0., scene_errors=0, scene_ms=0.,
+                                 obstacle_ms=0., embedding_ms=0., clusters_last=0, walls_last=0, floor_source_last="",
+                                 obstacles_small_last=0, obstacles_tentative_last=0,
+-                                record_saved=0, record_dropped=0)
++                                record_saved=0, record_dropped=0,
++                                ground_published=0, ground_ok_last=0, ground_filled_last=0, ground_suspect_last=0,
++                                ground_position_filled_last=0)
++        self.ground_pub = None
+         self.last_scene_error = ""
+         self.scene_error_log = {}  # 오류 문구 → (마지막 로그 시각, 그 뒤 건너뛴 횟수)
+         self.floor_prior = None
+@@ -358,6 +384,14 @@ class VisionNode(Node):
+             depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+             history=HistoryPolicy.KEEP_LAST)) if s["floor_plane_max_rate_hz"] > 0 else None
+         self.floor_plane_next = 0.
++        # 특허 접지 거리(2026-11-18): detections와 같은 header·QoS, std_msgs/String JSON(ground_range_message).
++        if s["ground_range_enable"]:
++            self.ground_pub = self.create_publisher(String, s["ground_range_topic"], QoSProfile(
++                depth=s["detections_qos_depth"], reliability=ReliabilityPolicy.RELIABLE,
++                durability=DurabilityPolicy.VOLATILE, history=HistoryPolicy.KEEP_LAST))
++            c = self.ground_config
++            self.get_logger().info(f"특허 접지 거리: {s['ground_range_topic']} ({'/'.join(c.classes)}, "
++                                   f"{c.min_range_m}~{c.max_range_m}m, 접지점 보정 {c.contact_offset_px}px)")
+         if s["registry_enable"]:
+             from .embedding import Embedder
+             # 모델은 시작 설정이다. 모델 오류는 시작을 거부하고, 갤러리 오류는 reload로 고칠 수 있게 둔다.
+@@ -439,6 +473,48 @@ class VisionNode(Node):
+                     camera_k=[float(v) for v in source_k], image_width=int(width), image_height=int(height),
+                     camera_height_m=d)
+ 
++    def ground_ranges(self, packet, floor):
++        """사람마다 특허 접지 거리(item["ground"])와 깊이와 고른 최종 거리(item["range"])를 붙인다(장면 worker에서만).
++        화면 글자(legacy_core.z_label)·기록·/amr/vision/ground_range가 같이 쓴다."""
++        c = self.ground_config
++        normal, d = floor_plane_optical(floor, self.obstacle_config)
++        plane = ground_range.refine_plane(packet["depth"], packet["k"], ground_range.floor_plane(floor, normal, d, c), c)
++        targets = [item for item in packet["items"] if item["class_name"] in c.classes]
++        if not targets:
++            self.scene_stats.update(ground_ok_last=0, ground_filled_last=0, ground_suspect_last=0)
++            return
++        gray = cv2.cvtColor(packet["color"], cv2.COLOR_BGR2GRAY)
++        ok = filled = suspect = 0
++        for item in targets:
++            item["ground"] = ground_range.estimate(item, gray, packet["k"], plane, c, packet["depth"])
++            item["range"] = ground_range.fuse(item["depth"], item["ground"], c)
++            ok += item["ground"]["status"] == "ok"
++            filled += item["range"]["source"] == "ground" and not item["range"]["suspect"]
++            suspect += item["range"]["suspect"]
++        self.scene_stats.update(ground_ok_last=ok, ground_filled_last=filled, ground_suspect_last=suspect)
++
++    @staticmethod
++    def ground_range_message(header, items, ids, floor, width, height, rotation):
++        """/amr/vision/ground_range JSON(schema 1). 대상 종류(기본 사람)만. 박스는 발행 컬러 영상 화소(detections와 같음).
++        distance_z_m: 최종 거리(광학 Z, TrackedObject.depth_z_m과 같은 뜻), distance_source: depth/ground/none,
++        depth_suspect: 깊이와 접지 거리가 많이 달라 가까운 값을 씀(유리 너머·다리 사이 배경 등).
++        ground_status: ok/no_floor/clipped_bottom/above_horizon/out_of_range/size_mismatch/foot_hidden/not_grounded/grid_reject.
++        ground_contact_height_m: 발 부분 사람 깊이 점의 바닥 위 높이(낮은 쪽 5%, 판단 못 하면 null)."""
++        out = []
++        for item, ident in zip(items, ids):
++            g, r = item.get("ground"), item.get("range")
++            if g is None:
++                continue
++            out.append(dict(id=ident, class_name=item["class_name"],
++                            box_xyxy=[float(v) for v in orientation.box_to_source(item["box_xyxy"], width, height, rotation)],
++                            depth_z_m=finite_or_none(item["depth"]["z_m"]), depth_status=item["depth"]["status"],
++                            ground_status=g["status"], ground_z_m=finite_or_none(g["z_m"]),
++                            ground_floor_m=finite_or_none(g["floor_m"]),
++                            ground_contact_height_m=finite_or_none(g.get("contact_height_m")), distance_z_m=finite_or_none(r["z_m"]),
++                            distance_source=r["source"], distance_valid=r["valid"], depth_suspect=r["suspect"]))
++        return dict(schema_version=1, stamp_ns=int(stamp_ns(header.stamp)), frame_id=header.frame_id,
++                    floor_source=floor["source"], items=out)
++
+     def publish_floor_plane(self, header, source_ns, floor, source_k, width, height):
+         if self.floor_plane_pub is None or time.monotonic() < self.floor_plane_next:
+             return
+@@ -692,6 +768,18 @@ class VisionNode(Node):
+         yolo, obstacles = scene.merge(packet["items"], obstacle["clusters"], k, s["merge_min_overlap"], own_points=own)
+         # 바닥 법선(광학 좌표): 3D 거리 조건·장애물 3D 상자·추적·objects3d가 같이 쓴다.
+         up, _ = floor_plane_optical(obstacle["floor"], self.obstacle_config)
++        if s["ground_range_enable"]:
++            self.ground_ranges(packet, obstacle["floor"])
++            if s["ground_range_fill_detections"]:
++                # 접지 거리를 발행 위치에도(2026-11-23): 위치가 없거나 접지 거리보다 크게 멀면 바꾼다. yolo는 items와 같은 순서.
++                filled = 0
++                for entry, item in zip(yolo, packet["items"]):
++                    result = ground_range.fill_position(entry["position"], entry["box_xyxy"], item.get("ground"), k,
++                                                        self.ground_config)
++                    if result is not None:
++                        entry["position"], entry["position_source"] = result
++                        filled += 1
++                self.scene_stats["ground_position_filled_last"] = filled
+         if s["nested_merge_enable"]:
+             height, width = packet["color"].shape[:2]
+             near = footprint_near(obstacle["debug"], up, s["nested_merge_max_gap_m"]) if s["nested_merge_max_gap_m"] > 0 else None
+@@ -762,6 +850,12 @@ class VisionNode(Node):
+         height, width = packet["color"].shape[:2]
+         self.detections_pub.publish(self.detections_message(header, entries, width, height, self.rotation))
+         stats["detections_published"] += 1
++        if self.ground_pub is not None:
++            # YOLO 항목은 entries 앞쪽에 packet["items"]와 같은 순서로 있다(scene.merge).
++            data = self.ground_range_message(header, packet["items"], scene.detection_ids(entries)[:len(yolo)],
++                                             obstacle["floor"], width, height, self.rotation)
++            self.ground_pub.publish(String(data=json.dumps(data, allow_nan=False)))
++            stats["ground_published"] += 1
+         if self.walls_pub is not None:
+             self.walls_pub.publish(self.walls_message(header, obstacle["walls"], self.rotation))
+         if self.objects3d_pub is not None:
+@@ -1049,7 +1143,13 @@ class VisionNode(Node):
+             walls=obstacle["walls"],  # 벽(박스·폭·높이·법선·광학 3D 상자). /amr/vision/walls로도 발행(walls_enable)
+             objects3d=obstacle.get("objects3d"),  # YOLO 물체·장애물 3D(entries 순서, 내부 정방향 광학 좌표). /amr/vision/objects3d로 발행
+             yolo=[dict(class_name=i["class_name"], confidence=i["confidence"], box_xyxy=i["box_xyxy"],
+-                       track_id=i["track_id"], depth_z_m=i["depth"]["z_m"], depth_status=i["depth"]["status"])
++                       track_id=i["track_id"], depth_z_m=i["depth"]["z_m"], depth_status=i["depth"]["status"],
++                       # 특허 접지 거리(ground_range_enable일 때 대상 종류만): 상태·광학 Z·바닥 위 거리·접지점, 고른 최종 거리
++                       **(dict(ground=dict(status=i["ground"]["status"], z_m=i["ground"]["z_m"], floor_m=i["ground"]["floor_m"],
++                                           contact_uv=i["ground"]["contact_uv"], height_m=i["ground"].get("height_m"),
++                                           contact_height_m=i["ground"].get("contact_height_m")),
++                               range=dict(z_m=finite_or_none(i["range"]["z_m"]), source=i["range"]["source"],
++                                          suspect=i["range"]["suspect"])) if "ground" in i else {}))
+                   for i in packet["items"]],
+             registry=dict(enabled=s["registry_enable"], state=self.registry_state,
+                           gallery_version=gallery.version if gallery is not None else None,
+diff --git a/ros_ws/src/amr_vision/config/vision.yaml b/ros_ws/src/amr_vision/config/vision.yaml
+index dfb0506..80a3289 100644
+--- a/ros_ws/src/amr_vision/config/vision.yaml
++++ b/ros_ws/src/amr_vision/config/vision.yaml
+@@ -166,7 +166,8 @@ amr_vision:
+     # 바닥 평면 발행(2026-10-27 VLM 요청: 주행 영역을 사진에 칠해 "경로에 사람이 있나" 질문). detections_enable일 때만.
+     # std_msgs/String JSON, RELIABLE+TRANSIENT_LOCAL depth 1. 좌표: 발행 컬러 영상의 광학 좌표, normal·p + d = 바닥 위 높이(m).
+     floor_plane_topic: /amr/vision/floor_plane
+-    floor_plane_max_rate_hz: 2.0        # 0이면 발행 안 함
++    floor_plane_max_rate_hz: 10.0       # 0이면 발행 안 함. 12-10 2→10: 바닥 선 노드가 최대 1.5m/s 주행 중 앞뒤 기울기 변화를 따라가도록
++                                        # (바닥은 장면 처리 때 계산되므로 실제로는 detections_max_rate_hz 이하. 작은 JSON이라 부담 적음)
+ 
+     # 벽 발행(2026-11-02 VLM 요청: Jetson 물체 나누기에서 벽 조각 거르기). detections_enable·obstacle_wall_enable일 때만.
+     # vision_msgs/Detection3DArray, header = detections와 같음, 벽마다 원본 광학 좌표 벽 방향 3D 상자(class_id wall). 벽이 없으면 빈 배열.
+@@ -233,6 +234,38 @@ amr_vision:
+     path_block_min_area_m2: 0.003
+     path_block_caution_keep_s: 1.0
+ 
++    # 특허 접지 거리(2026-11-18, 특허 10-2928236 실시, ground_range.py). 사람 발 위치(박스 아래 끝)에서 나간 광선과
++    # 매 프레임 바닥 평면의 교점으로 거리를 구한다(특허식 d = h·tan(α+φ)의 일반화). 깊이 ROI가 있으면 깊이를 쓰고,
++    # 없으면 이 거리로 메운다(화면 "G~"). 둘 다 있는데 많이 다르면 가까운 값 + depth_suspect(화면 "?").
++    # std_msgs/String JSON(schema 1), detections와 같은 header·QoS. 기록에는 yolo[].ground·range로 남는다.
++    # 기록 평가(experiments/ground_range/README.md 11절, 정답만으로 고른 사람 449명·29세션, 11-23): 깊이 대비 중앙 오차 5~6%,
++    # 크게 틀림(>30%·>0.3m) 1~2%. 줄자 정답이 아니라 깊이 대비다. 바닥을 못 찾은 프레임(카메라를 책상에 둔 세션 등)은 거리를 내지 않는다.
++    ground_range_enable: true
++    ground_range_topic: /amr/vision/ground_range
++    ground_range_classes: [person]
++    ground_range_min_range_m: 0.3
++    ground_range_max_range_m: 10.0        # 바닥 위 거리 상한. 12-10 4→10(사용자: 바닥에 닿아 있으면 멀어도 잼). 녹화 두 개 4~10m 사람 75명:
++                                          # 접지-깊이 |오차| 중앙 5.4%, 90% 15%. 먼 곳은 1화소가 수십 cm라 깊이와 같이 보여 줌
++    ground_range_bottom_margin_px: 10     # 박스 아래 끝이 화면 아래 이 안이면 발이 잘린 것(다리만 보이는 가까운 사람)
++    ground_range_contact_offset_px: 6.0   # 사람 박스 아래 끝이 실제 접지보다 약 6px(480 기준) 아래 → 그만큼 올려 계산(11-23 7→6)
++    ground_range_refine_plane: true       # 접지 거리에 쓰는 바닥만 깊이 잡음 가중 최소제곱으로 다시 맞춤(장애물 바닥은 그대로)
++    ground_range_hidden_height_m: 0.08    # 박스 바로 아래 깊이가 바닥보다 이만큼 높으면 발이 가려진 것으로 보고 거리 안 냄(0이면 안 봄)
++    ground_range_contact_max_height_m: 0.15  # 발 부분 사람 깊이 점이 바닥 위 이 높이를 넘으면 바닥에 안 이어진 사람(단상·계단) → 접지 거리 측정 불가(0이면 안 봄)
++    ground_range_min_height_m: 0.9        # 환산 키가 이 범위 밖이면 발이 아님(발 가림·얼굴만 잡힘), 0이면 안 봄
++    ground_range_max_height_m: 2.2
++    ground_range_floor_height_min_m: 0.2  # 이 카메라 높이 범위 밖 바닥 평면은 엉뚱한 면으로 보고 안 씀
++    ground_range_floor_height_max_m: 1.2
++    # 특허 (c)(d) 격자 방식을 발 위치 다듬기·발 확인에 쓰기. 기록에서 오차가 커지거나 가림을 못 걸러 기본 끔(README 참고).
++    ground_range_grid_contact: false
++    ground_range_grid_check: false
++    ground_range_grid_cells: 8            # 특허 N
++    ground_range_grid_threshold: 20.0     # 특허 청구항 6
++    ground_range_agree_abs_m: 0.5         # 깊이·접지 거리 차이 허용 max(0.5m, 15%). 걸을 때 앞발과 몸통이 0.3~0.4m 다름
++    ground_range_agree_ratio: 0.15
++    # 접지 거리를 /amr/vision/detections 사람 위치에도 반영(2026-11-23): 깊이 위치가 없거나 접지 거리보다 위 허용 넘게 멀면 접지 거리로.
++    # IPC 화면 거리·Jetson 4B 측정값·ACS 이벤트 distance_m이 같이 쓴다. false면 예전처럼 ground_range 토픽·화면·기록에만.
++    ground_range_fill_detections: true
++
+     # 등록 물체 검색. 모델·기준값은 VLM 프로젝트 PoC 결과로 정한다.
+     # 2026-10-28 사용자 지시("세 PC 같은 프로그램·같은 명령"): 개발 PC·노트북·테스트 PC 모두 같은 값으로 켬.
+     # 시험값: DINOv2 + 이 카메라 사진 갤러리, 기준 0.55(노트북 실측 재현율 85%·정밀도 67%). 각 PC ~/rag_test에 둔다.
+@@ -275,3 +308,46 @@ amr_vision:
+     record_enable: false
+     record_dir: ~/amr_vision_records
+     record_max_rate_hz: 1.0
++
++# 바닥 선 노드(2026-12-10, 특허 10-2928236 적용 과제). vision.launch.py floor_lines:=true일 때만 켜짐.
++# amr_vision 노드의 /amr/vision/floor_plane·ground_range와 카메라 토픽을 받아 바닥 선(출입통제선·안전 테이프)을 찾고 결과 그림을 낸다.
++# 선 검출 규칙·기준값 근거: experiments/ground_range/README.md 13~22절.
++amr_floor_lines:
++  ros__parameters:
++    image_rotation_deg: 0               # 위 amr_vision의 image_rotation_deg와 같게
++    color_topic: /camera/color/image_raw
++    depth_topic: /camera/depth/image_raw
++    color_info_topic: /camera/color/camera_info
++    floor_plane_topic: /amr/vision/floor_plane
++    ground_range_topic: /amr/vision/ground_range
++    objects_topic: /amr/vision/objects   # 사람 박스는 YOLO 추적 결과(빠름), 거리 글자는 ground_range를 같은 추적 번호로 붙임(12-11)
++    lines_topic: /amr/vision/floor_lines             # std_msgs/String JSON schema 1(인정된 선: 색·거리·바닥 좌표·영상 점)
++    image_topic: /amr/vision/floor_lines_image/compressed   # 결과 그림 JPEG(받는 쪽이 있을 때만). rqt_image_view에서 floor_lines_image 선택
++    depth_16u_scale_m: 0.001
++    max_rate_hz: 10.0                   # 선 검출 상한(주행 1.5m/s에서 연속 3번 = 0.3초 = 0.45m)
++    keep_frames: 3                      # 같은 선이 연속 이만큼 보여야 인정
++    max_gap_s: 0.5
++    plane_max_age_s: 1.0                # floor_plane이 영상보다 이만큼 넘게 어긋나면 선 검출 안 함
++    people_max_age_s: 0.5               # 사람 박스(objects)와 영상 시각 차 상한
++    ground_max_age_s: 1.0               # 거리 글자(ground_range) 시각 차 상한
++    contact_offset_px: 6.0              # 위 ground_range_contact_offset_px와 같게(지도에 사람 점 찍을 때만)
++    image_max_rate_hz: 5.0              # 결과 그림 발행 상한(JPEG 약 40KB → 5Hz 0.2MB/s)
++    window_max_rate_hz: 15.0            # 화면 창 상한(show_window). 카메라 영상마다 가장 최근 결과를 얹어 그려 부드럽게(선은 최대 한 번 처리만큼 늦게 따라감)
++    jpeg_quality: 80
++    show_window: false                  # true: 이 PC 화면에 창으로도 보여 줌
++    # ── 현장 조정값(12-11) ── 이 사무실(회백 광택 바닥·밝은 조명·새 테이프, 카메라 0.45m) 녹화·기록으로 정한 숫자.
++    # 다른 현장(바닥·조명·테이프 색이 다름)에서는 다시 맞춰야 한다. 근거: experiments/ground_range README 19~26절.
++    site_green_hue: [40, 85]            # 초록 색상 범위(OpenCV 0~180)
++    site_orange_hue: [20, 170]          # 빨강~주황: 색상 ≤ 앞 값 또는 ≥ 뒤 값
++    site_sat_min: 60                    # 절대 색 채도 하한
++    site_val_min: 120                   # 절대 색 밝기 하한
++    site_rel_green: 2.0                 # 둘레 대비 초록 기준(Lab)
++    site_rel_red: 3.0                   # 둘레 대비 빨강 기준(Lab)
++    site_rel_yellow_db: 4.0             # 노란 기운 이만큼 넘으면 초록에서 뺌(노란 줄자·노란 선)
++    site_tone_green: [5.0, 3.0, 5.0]    # 새로 찾은 초록 선 받기: 진함 ≥ 앞, 또는 ≥ 가운데 이면서 주변보다 뒤 값만큼 어두움
++    site_tone_orange: [8.0, 5.0, 10.0]  # 같은 규칙, 빨강
++    site_side_max: 12.0                 # 선 양쪽 바닥색 차 상한(물건 밑동 경계 거름)
++    site_free_min: 0.3                  # 선 너머 물건이 없는 점 비율 하한(물건 밑동에만 있는 선 거름)
++    site_radial_min_width: 0.025        # 로봇 바로 앞으로 뻗은 선의 바닥 폭 하한(m, 테이프 폭 가정)
++    site_radial_max_near: 1.0           # 로봇 바로 앞으로 뻗은 선은 이 거리(m) 안부터 보여야 받음. 늘어진 전선 헛선을 실제로 막는 값
++                                        # (키우면 헛선↑). 카메라 화면 맨 아래 바닥이 이보다 멀면 바로 앞 선은 못 받음(이 로봇 0.45m·6°는 약 0.56m)
+diff --git a/ros_ws/src/amr_vision/config/vision_conveyor.yaml b/ros_ws/src/amr_vision/config/vision_conveyor.yaml
+index 7c95a49..77642bc 100644
+--- a/ros_ws/src/amr_vision/config/vision_conveyor.yaml
++++ b/ros_ws/src/amr_vision/config/vision_conveyor.yaml
+@@ -172,7 +172,8 @@ amr_vision:
+     # 바닥 평면 발행(2026-10-27 VLM 요청: 주행 영역을 사진에 칠해 "경로에 사람이 있나" 질문). detections_enable일 때만.
+     # std_msgs/String JSON, RELIABLE+TRANSIENT_LOCAL depth 1. 좌표: 발행 컬러 영상의 광학 좌표, normal·p + d = 바닥 위 높이(m).
+     floor_plane_topic: /amr/vision/floor_plane
+-    floor_plane_max_rate_hz: 2.0        # 0이면 발행 안 함
++    floor_plane_max_rate_hz: 10.0       # 0이면 발행 안 함. 12-10 2→10: 바닥 선 노드가 최대 1.5m/s 주행 중 앞뒤 기울기 변화를 따라가도록
++                                        # (바닥은 장면 처리 때 계산되므로 실제로는 detections_max_rate_hz 이하. 작은 JSON이라 부담 적음)
+ 
+     # 벽 발행(2026-11-02 VLM 요청: Jetson 물체 나누기에서 벽 조각 거르기). detections_enable·obstacle_wall_enable일 때만.
+     # vision_msgs/Detection3DArray, header = detections와 같음, 벽마다 원본 광학 좌표 벽 방향 3D 상자(class_id wall). 벽이 없으면 빈 배열.
+@@ -239,6 +240,38 @@ amr_vision:
+     path_block_min_area_m2: 0.003
+     path_block_caution_keep_s: 1.0
+ 
++    # 특허 접지 거리(2026-11-18, 특허 10-2928236 실시, ground_range.py). 사람 발 위치(박스 아래 끝)에서 나간 광선과
++    # 매 프레임 바닥 평면의 교점으로 거리를 구한다(특허식 d = h·tan(α+φ)의 일반화). 깊이 ROI가 있으면 깊이를 쓰고,
++    # 없으면 이 거리로 메운다(화면 "G~"). 둘 다 있는데 많이 다르면 가까운 값 + depth_suspect(화면 "?").
++    # std_msgs/String JSON(schema 1), detections와 같은 header·QoS. 기록에는 yolo[].ground·range로 남는다.
++    # 기록 평가(experiments/ground_range/README.md 11절, 정답만으로 고른 사람 449명·29세션, 11-23): 깊이 대비 중앙 오차 5~6%,
++    # 크게 틀림(>30%·>0.3m) 1~2%. 줄자 정답이 아니라 깊이 대비다. 바닥을 못 찾은 프레임(카메라를 책상에 둔 세션 등)은 거리를 내지 않는다.
++    ground_range_enable: true
++    ground_range_topic: /amr/vision/ground_range
++    ground_range_classes: [person]
++    ground_range_min_range_m: 0.3
++    ground_range_max_range_m: 10.0        # 바닥 위 거리 상한. 12-10 4→10(사용자: 바닥에 닿아 있으면 멀어도 잼). 녹화 두 개 4~10m 사람 75명:
++                                          # 접지-깊이 |오차| 중앙 5.4%, 90% 15%. 먼 곳은 1화소가 수십 cm라 깊이와 같이 보여 줌
++    ground_range_bottom_margin_px: 10     # 박스 아래 끝이 화면 아래 이 안이면 발이 잘린 것(다리만 보이는 가까운 사람)
++    ground_range_contact_offset_px: 6.0   # 사람 박스 아래 끝이 실제 접지보다 약 6px(480 기준) 아래 → 그만큼 올려 계산(11-23 7→6)
++    ground_range_refine_plane: true       # 접지 거리에 쓰는 바닥만 깊이 잡음 가중 최소제곱으로 다시 맞춤(장애물 바닥은 그대로)
++    ground_range_hidden_height_m: 0.08    # 박스 바로 아래 깊이가 바닥보다 이만큼 높으면 발이 가려진 것으로 보고 거리 안 냄(0이면 안 봄)
++    ground_range_contact_max_height_m: 0.15  # 발 부분 사람 깊이 점이 바닥 위 이 높이를 넘으면 바닥에 안 이어진 사람(단상·계단) → 접지 거리 측정 불가(0이면 안 봄)
++    ground_range_min_height_m: 0.9        # 환산 키가 이 범위 밖이면 발이 아님(발 가림·얼굴만 잡힘), 0이면 안 봄
++    ground_range_max_height_m: 2.2
++    ground_range_floor_height_min_m: 0.2  # 이 카메라 높이 범위 밖 바닥 평면은 엉뚱한 면으로 보고 안 씀
++    ground_range_floor_height_max_m: 1.2
++    # 특허 (c)(d) 격자 방식을 발 위치 다듬기·발 확인에 쓰기. 기록에서 오차가 커지거나 가림을 못 걸러 기본 끔(README 참고).
++    ground_range_grid_contact: false
++    ground_range_grid_check: false
++    ground_range_grid_cells: 8            # 특허 N
++    ground_range_grid_threshold: 20.0     # 특허 청구항 6
++    ground_range_agree_abs_m: 0.5         # 깊이·접지 거리 차이 허용 max(0.5m, 15%). 걸을 때 앞발과 몸통이 0.3~0.4m 다름
++    ground_range_agree_ratio: 0.15
++    # 접지 거리를 /amr/vision/detections 사람 위치에도 반영(2026-11-23): 깊이 위치가 없거나 접지 거리보다 위 허용 넘게 멀면 접지 거리로.
++    # IPC 화면 거리·Jetson 4B 측정값·ACS 이벤트 distance_m이 같이 쓴다. false면 예전처럼 ground_range 토픽·화면·기록에만.
++    ground_range_fill_detections: true
++
+     # 등록 물체 검색. 모델·기준값은 VLM 프로젝트 PoC 결과로 정한다.
+     # 2026-10-28 사용자 지시("세 PC 같은 프로그램·같은 명령"): 개발 PC·노트북·테스트 PC 모두 같은 값으로 켬.
+     # 시험값: DINOv2 + 이 카메라 사진 갤러리, 기준 0.55(노트북 실측 재현율 85%·정밀도 67%). 각 PC ~/rag_test에 둔다.
+@@ -281,3 +314,46 @@ amr_vision:
+     record_enable: false
+     record_dir: ~/amr_vision_records
+     record_max_rate_hz: 1.0
++
++# 바닥 선 노드(2026-12-10, 특허 10-2928236 적용 과제). vision.launch.py floor_lines:=true일 때만 켜짐.
++# amr_vision 노드의 /amr/vision/floor_plane·ground_range와 카메라 토픽을 받아 바닥 선(출입통제선·안전 테이프)을 찾고 결과 그림을 낸다.
++# 선 검출 규칙·기준값 근거: experiments/ground_range/README.md 13~22절.
++amr_floor_lines:
++  ros__parameters:
++    image_rotation_deg: 0               # 위 amr_vision의 image_rotation_deg와 같게
++    color_topic: /camera/color/image_raw
++    depth_topic: /camera/depth/image_raw
++    color_info_topic: /camera/color/camera_info
++    floor_plane_topic: /amr/vision/floor_plane
++    ground_range_topic: /amr/vision/ground_range
++    objects_topic: /amr/vision/objects   # 사람 박스는 YOLO 추적 결과(빠름), 거리 글자는 ground_range를 같은 추적 번호로 붙임(12-11)
++    lines_topic: /amr/vision/floor_lines             # std_msgs/String JSON schema 1(인정된 선: 색·거리·바닥 좌표·영상 점)
++    image_topic: /amr/vision/floor_lines_image/compressed   # 결과 그림 JPEG(받는 쪽이 있을 때만). rqt_image_view에서 floor_lines_image 선택
++    depth_16u_scale_m: 0.001
++    max_rate_hz: 10.0                   # 선 검출 상한(주행 1.5m/s에서 연속 3번 = 0.3초 = 0.45m)
++    keep_frames: 3                      # 같은 선이 연속 이만큼 보여야 인정
++    max_gap_s: 0.5
++    plane_max_age_s: 1.0                # floor_plane이 영상보다 이만큼 넘게 어긋나면 선 검출 안 함
++    people_max_age_s: 0.5               # 사람 박스(objects)와 영상 시각 차 상한
++    ground_max_age_s: 1.0               # 거리 글자(ground_range) 시각 차 상한
++    contact_offset_px: 6.0              # 위 ground_range_contact_offset_px와 같게(지도에 사람 점 찍을 때만)
++    image_max_rate_hz: 5.0              # 결과 그림 발행 상한(JPEG 약 40KB → 5Hz 0.2MB/s)
++    window_max_rate_hz: 15.0            # 화면 창 상한(show_window). 카메라 영상마다 가장 최근 결과를 얹어 그려 부드럽게(선은 최대 한 번 처리만큼 늦게 따라감)
++    jpeg_quality: 80
++    show_window: false                  # true: 이 PC 화면에 창으로도 보여 줌
++    # ── 현장 조정값(12-11) ── 이 사무실(회백 광택 바닥·밝은 조명·새 테이프, 카메라 0.45m) 녹화·기록으로 정한 숫자.
++    # 다른 현장(바닥·조명·테이프 색이 다름)에서는 다시 맞춰야 한다. 근거: experiments/ground_range README 19~26절.
++    site_green_hue: [40, 85]            # 초록 색상 범위(OpenCV 0~180)
++    site_orange_hue: [20, 170]          # 빨강~주황: 색상 ≤ 앞 값 또는 ≥ 뒤 값
++    site_sat_min: 60                    # 절대 색 채도 하한
++    site_val_min: 120                   # 절대 색 밝기 하한
++    site_rel_green: 2.0                 # 둘레 대비 초록 기준(Lab)
++    site_rel_red: 3.0                   # 둘레 대비 빨강 기준(Lab)
++    site_rel_yellow_db: 4.0             # 노란 기운 이만큼 넘으면 초록에서 뺌(노란 줄자·노란 선)
++    site_tone_green: [5.0, 3.0, 5.0]    # 새로 찾은 초록 선 받기: 진함 ≥ 앞, 또는 ≥ 가운데 이면서 주변보다 뒤 값만큼 어두움
++    site_tone_orange: [8.0, 5.0, 10.0]  # 같은 규칙, 빨강
++    site_side_max: 12.0                 # 선 양쪽 바닥색 차 상한(물건 밑동 경계 거름)
++    site_free_min: 0.3                  # 선 너머 물건이 없는 점 비율 하한(물건 밑동에만 있는 선 거름)
++    site_radial_min_width: 0.025        # 로봇 바로 앞으로 뻗은 선의 바닥 폭 하한(m, 테이프 폭 가정)
++    site_radial_max_near: 1.0           # 로봇 바로 앞으로 뻗은 선은 이 거리(m) 안부터 보여야 받음. 늘어진 전선 헛선을 실제로 막는 값
++                                        # (키우면 헛선↑). 카메라 화면 맨 아래 바닥이 이보다 멀면 바로 앞 선은 못 받음(이 로봇 0.45m·6°는 약 0.56m)
+diff --git a/ros_ws/src/amr_vision/launch/vision.launch.py b/ros_ws/src/amr_vision/launch/vision.launch.py
+index 57ecc09..3ad19c9 100644
+--- a/ros_ws/src/amr_vision/launch/vision.launch.py
++++ b/ros_ws/src/amr_vision/launch/vision.launch.py
+@@ -7,6 +7,7 @@ WBF로 합치고 나머지4종은 기존 모델 결과를 쓴다. person_fusion:
+ 카메라 방향(image_rotation_deg)은 장착에 따라 고정이므로 vision.yaml에서만 정한다.
+ 설정 파일은 컴퓨터 이름으로 고른다(amr_vision/robot_config.py: 리프트형 vision.yaml, 컨베이어형 vision_conveyor.yaml).
+ params_file:=<파일>을 주면 그 파일을 쓴다. 컴퓨터 이름과 무관하게 정하려면 AMR_ROBOT=lift 또는 conveyor.
++바닥 선 노드(floor_lines_node, 특허 적용 과제)는 floor_lines:=true일 때만 같이 켠다(기본 꺼짐, 설정은 vision.yaml amr_floor_lines).
+ 장면 기능은 vision.yaml에서 켜거나 아래 인자로 덮어쓴다(비우면 vision.yaml 값):
+   detections_enable:=true  registry_enable:=true  registry_threshold:=0.xx  record_enable:=true
+ 화면 표시(창·확인용 영상 토픽): display_style:=names_ko(기본, 이름 있는 물체만 상자+한글 이름) 또는 detail(예전 상세 표시)
+@@ -30,6 +31,7 @@ from amr_vision.robot_config import LABELS, select
+ 
+ # 비어 있지 않을 때만 vision.yaml을 덮어쓰는 장면 인자와 형식.
+ SCENE_OVERRIDES = dict(detections_enable=bool, registry_enable=bool, record_enable=bool, obstacle_boxes_enable=bool, obstacle_points_enable=bool,
++                       ground_range_enable=bool,
+                        registry_threshold=float, registry_path=str, embedding_model_path=str,
+                        embedding_device=str, record_dir=str, registry_max_crops=int, registry_max_rate_hz=float,
+                        display_style=str, display_font_path=str)
+@@ -92,8 +94,19 @@ def vision_node(context):
+             overrides])
+     # Q/창닫기로 노드가 종료되면 이 launch가 시작한 카메라도 정상 종료한다.
+     # 다른 터미널/서비스에서 실행된 카메라에는 영향을 주지 않는다.
+-    return [*(LogInfo(msg=line) for line in lines), node, RegisterEventHandler(OnProcessExit(target_action=node,
++    actions = [*(LogInfo(msg=line) for line in lines), node, RegisterEventHandler(OnProcessExit(target_action=node,
+         on_exit=[OpaqueFunction(function=shutdown_if_running)]))]
++    # 바닥 선 노드: vision_node의 /amr/vision/floor_plane·ground_range와 카메라 토픽을 받아 따로 처리(같은 설정 파일).
++    # 꺼도 vision_node는 그대로. 설정 파일에 amr_floor_lines 묶음이 없으면 코드 기본값(floor_lines_node.DEFAULTS).
++    if LaunchConfiguration("floor_lines").perform(context).strip().lower() == "true":
++        fl_params = {"show_window": ParameterValue(LaunchConfiguration("floor_lines_window"), value_type=bool)}
++        if prefix:      # vision_node와 같은 카메라 토픽
++            fl_params.update(color_topic=f"{prefix}/color/image_raw", depth_topic=f"{prefix}/depth/image_raw",
++                             color_info_topic=f"{prefix}/color/camera_info")
++        actions.append(Node(package="amr_vision", executable="floor_lines_node", name="amr_floor_lines", output="screen",
++            additional_env={"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
++            parameters=[params_file, fl_params]))
++    return actions
+ 
+ 
+ def generate_launch_description():
+@@ -113,6 +126,10 @@ def generate_launch_description():
+         DeclareLaunchArgument("show_window", default_value="false"),
+         DeclareLaunchArgument("camera_prefix", default_value="",
+                               description="카메라 토픽 앞머리(예: /ai/camera). 비우면 vision.yaml 값(/camera/...)"),
++        DeclareLaunchArgument("floor_lines", default_value="false",
++                              description="true: 바닥 선 노드도 켬(/amr/vision/floor_lines, 결과 그림 /amr/vision/floor_lines_image/compressed)"),
++        DeclareLaunchArgument("floor_lines_window", default_value="false",
++                              description="true: 바닥 선 결과 그림을 이 PC 화면 창으로도 보여 줌(rqt_image_view 없을 때)"),
+         *[DeclareLaunchArgument(name, default_value="", description="비우면 vision.yaml 값")
+           for name in SCENE_OVERRIDES],
+         # IPC에서 이미 카메라 토픽을 발행하면 false 유지. true일 때만 공식 드라이버를
+diff --git a/ros_ws/src/amr_vision/setup.py b/ros_ws/src/amr_vision/setup.py
+index 7ed3597..af4d933 100644
+--- a/ros_ws/src/amr_vision/setup.py
++++ b/ros_ws/src/amr_vision/setup.py
+@@ -19,4 +19,5 @@ setup(name="amr_vision", version="0.2.0", packages=find_packages(exclude=["test"
+                                           "check_results = amr_vision.check_results:main",
+                                           "check_openvino = amr_vision.inference:main",
+                                           "registry_tool = amr_vision.registry_tool:main",
+-                                          "measure_load = amr_vision.measure_load:main"]})
++                                          "measure_load = amr_vision.measure_load:main",
++                                          "floor_lines_node = amr_vision.floor_lines_node:main"]})
